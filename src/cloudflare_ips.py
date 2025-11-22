@@ -1,14 +1,17 @@
 """
 Cloudflare CDN 节点管理模块
 
-该模块提供Cloudflare全球Anycast网络的IP地址管理功能,基于Cloudflare官方
-公开的IP段信息,实现智能化的IP地址生成、筛选和地理位置映射。
+该模块提供 Cloudflare 全球 Anycast 网络的 IP 地址管理功能。
+支持两种 IP 获取方式:
+1. 从 IP 库 API 获取已测试的优质 IP（新增，推荐）
+2. 基于 Cloudflare 官方公开的 IP 段信息生成 IP（原有功能，保留兼容）
 
 主要功能:
-- IPv4 CIDR范围智能解析与IP生成
-- 基于实测数据的IP质量分级系统
-- IATA机场代码到地理位置的映射
-- 优质IP地址库(经过网络质量验证)
+- 从 IP 库 API 获取已测试的 IP 数据
+- IPv4 CIDR 范围智能解析与 IP 生成（兼容模式）
+- 基于实测数据的 IP 质量分级系统
+- IATA 机场代码到地理位置的映射
+- 优质 IP 地址库（经过网络质量验证）
 
 参考资料:
 - Cloudflare IP Ranges: https://www.cloudflare.com/ips/
@@ -21,58 +24,41 @@ from typing import List, Dict, Optional
 from dataclasses import dataclass
 import logging
 
+from api_client import BestIPAPIClient, ServerEndpoint
+
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class ServerEndpoint:
-    """
-    CDN服务器端点信息
-
-    存储单个CDN节点的完整配置信息,包括网络地址、端口配置、
-    地理位置数据以及性能测试结果。
-
-    Attributes:
-        ip: IPv4地址
-        port: 服务端口
-        source_port: 源端口(0表示系统自动分配)
-        tls: 是否启用TLS加密
-        datacenter: 数据中心标识
-        region: 地理区域
-        country: 国家/地区代码
-        city: 城市名称
-        iata: IATA机场代码(用于地理位置标识)
-        asn: 自治系统号(Cloudflare ASN: 13335)
-        tcp_delay: TCP连接延迟(毫秒),测试后填充
-        download_speed: 下载速度(MB/s),测试后填充
-    """
-    ip: str
-    port: int
-    source_port: int = 0
-    tls: bool = False
-    datacenter: str = ""
-    region: str = ""
-    country: str = ""
-    city: str = ""
-    iata: str = ""
-    asn: int = 13335  # Cloudflare官方ASN编号
-    tcp_delay: Optional[float] = None
-    download_speed: Optional[float] = None
 
 
 class CloudflareCDNProvider:
     """
-    Cloudflare CDN网络节点提供器
+    Cloudflare CDN 网络节点提供器
 
-    管理Cloudflare全球Anycast网络的IP地址池,提供基于CIDR范围的
-    智能IP生成、质量分级筛选以及地理位置映射功能。
+    管理 Cloudflare 全球 Anycast 网络的 IP 地址池，提供两种获取方式：
+    1. 从 IP 库 API 获取已测试的优质 IP（推荐，性能更好）
+    2. 基于 CIDR 范围的智能 IP 生成（兼容模式）
 
     核心特性:
-    1. 智能IP生成算法 - 优先选择网段起始地址,提高可用性
-    2. 三级质量分级 - 基于实测数据区分高/中/低质量IP段
-    3. 地理位置感知 - 支持通过IATA代码进行区域性优化
-    4. 缓存机制 - 提升重复查询性能
+    1. IP 库 API 集成 - 获取经过实际测试的 IP 数据
+    2. 智能预筛选 - 基于历史测试数据排序和筛选
+    3. 智能IP生成算法 - 优先选择网段起始地址,提高可用性（兼容模式）
+    4. 三级质量分级 - 基于实测数据区分高/中/低质量IP段（兼容模式）
+    5. 地理位置感知 - 支持通过IATA代码进行区域性优化
+    6. 缓存机制 - 提升重复查询性能
     """
+
+    # IP 库 API 相关配置
+    DEFAULT_DATACENTER = "HKG"  # 默认数据中心（单个）
+    ALL_DATACENTERS = ["FUK", "HKG", "ICN", "NRT", "SIN"]  # 所有支持的数据中心
+
+    # IATA 代码到数据中心代码的映射
+    # 当前支持的亚太地区数据中心
+    IATA_TO_DATACENTER = {
+        "FUK": "FUK",  # 福冈
+        "HKG": "HKG",  # 香港
+        "ICN": "ICN",  # 首尔
+        "NRT": "NRT",  # 东京成田
+        "SIN": "SIN",  # 新加坡
+    }
 
     # Cloudflare官方公布的IPv4 Anycast地址段
     # 数据来源: https://www.cloudflare.com/ips/
@@ -131,10 +117,27 @@ class CloudflareCDNProvider:
         "DXB": {"city": "Dubai", "region": "Middle East", "country": "AE"},
     }
 
-    def __init__(self):
-        """初始化CDN节点提供器,建立缓存结构"""
+    def __init__(self, api_client: Optional[BestIPAPIClient] = None):
+        """
+        初始化 CDN 节点提供器
+
+        Args:
+            api_client: IP 库 API 客户端实例，如果为 None 则创建新实例
+        """
         self._cache: Dict[str, List[str]] = {}
-        logger.info("Cloudflare CDN节点提供器初始化完成")
+        self._owns_api_client = api_client is None  # 标记是否拥有 API 客户端
+        self.api_client = api_client or BestIPAPIClient()
+        logger.info("Cloudflare CDN 节点提供器初始化完成（支持 IP 库 API）")
+
+    def close(self):
+        """
+        关闭 CDN 节点提供器，释放资源
+
+        如果提供器创建了自己的 API 客户端实例，则关闭它
+        """
+        if self._owns_api_client and hasattr(self, 'api_client'):
+            logger.debug("关闭 CDN 提供器的 API 客户端")
+            self.api_client.close()
 
     def generate_ips_from_cidr(
         self,
@@ -340,73 +343,6 @@ class CloudflareCDNProvider:
         logger.info(f"从 {len(premium_ranges)} 个优质网段生成了 {len(all_ips)} 个IP地址")
         return all_ips
 
-    def create_endpoint_list(
-        self,
-        port: int = 443,
-        count: int = 100,
-        location_code: Optional[str] = None
-    ) -> List[ServerEndpoint]:
-        """
-        创建CDN服务器端点列表
-
-        根据指定参数生成一组CDN端点配置,包含IP地址、端口、
-        TLS配置以及可选的地理位置元数据。
-
-        Args:
-            port: 服务端口号
-            count: 生成端点数量
-            location_code: IATA位置代码(可选,用于添加地理信息)
-
-        Returns:
-            ServerEndpoint对象列表
-        """
-        # 判断端口是否需要TLS加密
-        secure_ports = {443, 2053, 2083, 2087, 2096, 8443}
-        requires_tls = port in secure_ports
-
-        # 生成IP地址池
-        ips_per_range = max(1, count // len(self.OFFICIAL_IPV4_RANGES))
-        ip_pool = self.get_quality_optimized_ips(ips_per_range=ips_per_range)
-
-        # 限制到指定数量
-        ip_pool = ip_pool[:count]
-
-        # 构建端点对象列表
-        endpoints = []
-        for ip_address in ip_pool:
-            # 如果指定了位置代码,附加地理信息
-            if location_code and location_code in self.LOCATION_DATABASE:
-                geo_data = self.LOCATION_DATABASE[location_code]
-                endpoint = ServerEndpoint(
-                    ip=ip_address,
-                    port=port,
-                    tls=requires_tls,
-                    datacenter=location_code,
-                    region=geo_data["region"],
-                    country=geo_data["country"],
-                    city=geo_data["city"],
-                    iata=location_code,
-                    asn=13335
-                )
-            else:
-                # 使用默认全球配置
-                endpoint = ServerEndpoint(
-                    ip=ip_address,
-                    port=port,
-                    tls=requires_tls,
-                    datacenter="Cloudflare",
-                    region="Global Anycast",
-                    country="US",
-                    city="",
-                    iata="",
-                    asn=13335
-                )
-
-            endpoints.append(endpoint)
-
-        logger.info(f"创建了 {len(endpoints)} 个CDN端点 (port={port}, tls={requires_tls})")
-        return endpoints
-
     def get_verified_premium_ips(
         self,
         port: int = 443,
@@ -521,6 +457,221 @@ class CloudflareCDNProvider:
 
         logger.info(f"返回 {len(endpoints)} 个优质CDN端点")
         return endpoints
+
+    # === IP 库 API 集成方法（新增） ===
+
+    def _normalize_iata_codes(self, iata_codes: Optional[List[str]]) -> List[str]:
+        """
+        规范化 IATA 代码列表，转换为数据中心代码
+
+        Args:
+            iata_codes: IATA 代码列表，如果为 None 则使用默认数据中心（HKG）
+
+        Returns:
+            数据中心代码列表
+
+        Raises:
+            ValueError: 如果包含不支持的 IATA 代码
+        """
+        # 如果未指定，使用默认数据中心（HKG）
+        if not iata_codes:
+            logger.info(f"未指定 IATA 代码，使用默认数据中心: {self.DEFAULT_DATACENTER}")
+            return [self.DEFAULT_DATACENTER]
+
+        # 规范化并验证 IATA 代码
+        normalized: List[str] = []
+        for code in iata_codes:
+            upper_code = code.upper() if isinstance(code, str) else str(code)
+            datacenter = self.IATA_TO_DATACENTER.get(upper_code)
+
+            if not datacenter:
+                # 收集所有支持的 IATA 代码用于错误提示
+                supported_codes = ", ".join(sorted(self.IATA_TO_DATACENTER.keys()))
+                raise ValueError(
+                    f"不支持的 IATA 代码: '{code}'。"
+                    f"当前支持的数据中心: {supported_codes}"
+                )
+
+            normalized.append(datacenter)
+
+        logger.info(f"IATA 代码 {iata_codes} 映射为数据中心 {normalized}")
+        return normalized
+
+    def fetch_ips_from_database(
+        self,
+        iata_codes: Optional[List[str]] = None,
+        max_ips: Optional[int] = None
+    ) -> List[ServerEndpoint]:
+        """
+        从 IP 库 API 获取已测试的 IP 数据
+
+        这是推荐的 IP 获取方式，优势：
+        1. 获取的 IP 都是经过实际测试的，质量有保障
+        2. 包含历史测试数据（延迟、速度），可用于预筛选
+        3. 避免了随机生成 IP 的不确定性
+
+        工作流程：
+        1. 规范化 IATA 代码为数据中心代码
+        2. 对每个数据中心调用 API 获取 IP 列表
+        3. 合并所有数据中心的 IP
+        4. 按历史速度降序排序（速度快的优先）
+        5. 可选：截取前 N 个 IP
+
+        Args:
+            iata_codes: IATA 代码列表（如 ["HKG", "NRT"]），为 None 时使用默认列表
+            max_ips: 最大返回数量，为 None 时返回所有
+
+        Returns:
+            ServerEndpoint 列表，包含历史测试数据，已按速度排序
+
+        Raises:
+            ValueError: IATA 代码无效
+            RuntimeError: API 请求失败
+        """
+        # 规范化 IATA 代码
+        datacenters = self._normalize_iata_codes(iata_codes)
+
+        # 从 API 获取所有数据中心的 IP
+        endpoints: List[ServerEndpoint] = []
+        failed_datacenters: List[str] = []
+
+        for dc in datacenters:
+            try:
+                dc_endpoints = self.api_client.list_ips(dc)
+                endpoints.extend(dc_endpoints)
+                logger.info(f"数据中心 {dc} 获取到 {len(dc_endpoints)} 个 IP")
+            except RuntimeError as e:
+                logger.error(f"获取数据中心 {dc} 的 IP 失败: {e}")
+                failed_datacenters.append(dc)
+                # 继续处理其他数据中心，不中断整个流程
+                continue
+
+        # 提示失败的数据中心
+        if failed_datacenters:
+            logger.warning(
+                f"以下数据中心获取失败: {', '.join(failed_datacenters)} "
+                f"({len(failed_datacenters)}/{len(datacenters)})"
+            )
+
+        if not endpoints:
+            raise RuntimeError(
+                f"未能从任何数据中心获取到 IP 数据。"
+                f"请检查 IP 库 API 服务 (http://localhost:3000) 是否正常运行。"
+                f"失败的数据中心: {', '.join(datacenters)}"
+            )
+
+        logger.info(f"从 {len(datacenters)} 个数据中心总共获取到 {len(endpoints)} 个 IP")
+
+        # 按历史速度降序排序（速度快的优先）
+        # 对于没有速度数据的 IP，视为 0
+        endpoints.sort(key=lambda ep: ep.download_speed or 0, reverse=True)
+
+        # 限制数量
+        if max_ips and max_ips > 0:
+            endpoints = endpoints[:max_ips]
+            logger.info(f"应用数量限制，返回前 {max_ips} 个 IP")
+
+        logger.info(f"最终返回 {len(endpoints)} 个已排序的 IP（按速度降序）")
+        return endpoints
+
+    def create_endpoint_list(
+        self,
+        port: int = 443,
+        count: int = 100,
+        location_code: Optional[str] = None,
+        use_api: bool = True
+    ) -> List[ServerEndpoint]:
+        """
+        创建 CDN 服务器端点列表（支持两种模式）
+
+        此方法提供向后兼容性，同时支持新的 IP 库 API 模式。
+
+        模式选择：
+        1. use_api=True（默认，推荐）- 从 IP 库 API 获取已测试的 IP
+        2. use_api=False（兼容模式）- 使用原有的 IP 生成逻辑
+
+        Args:
+            port: 服务端口号（仅兼容模式使用）
+            count: 生成端点数量（仅兼容模式使用）
+            location_code: IATA 位置代码（如 "HKG"）
+            use_api: 是否使用 IP 库 API（默认 True）
+
+        Returns:
+            ServerEndpoint 对象列表
+
+        Raises:
+            ValueError: IATA 代码无效（API 模式）
+            RuntimeError: API 请求失败（API 模式）
+        """
+        if use_api:
+            # 新模式：从 IP 库 API 获取
+            logger.info(f"使用 IP 库 API 模式获取 IP（IATA: {location_code or '默认'}）")
+
+            # 转换单个 IATA 代码为列表
+            iata_list = [location_code] if location_code else None
+
+            try:
+                # 处理 count 参数：None 或 0 表示不限制，否则传递具体数值
+                max_count = count if (count is not None and count > 0) else None
+
+                return self.fetch_ips_from_database(
+                    iata_codes=iata_list,
+                    max_ips=max_count
+                )
+            except Exception as e:
+                logger.error(f"从 IP 库 API 获取 IP 失败: {e}")
+                raise
+
+        else:
+            # 兼容模式：使用原有的 IP 生成逻辑
+            logger.info(f"使用兼容模式生成 IP（IATA: {location_code or '无'}）")
+
+            # 判断端口是否需要TLS加密
+            secure_ports = {443, 2053, 2083, 2087, 2096, 8443}
+            requires_tls = port in secure_ports
+
+            # 生成IP地址池
+            ips_per_range = max(1, count // len(self.OFFICIAL_IPV4_RANGES))
+            ip_pool = self.get_quality_optimized_ips(ips_per_range=ips_per_range)
+
+            # 限制到指定数量
+            ip_pool = ip_pool[:count]
+
+            # 构建端点对象列表
+            endpoints = []
+            for ip_address in ip_pool:
+                # 如果指定了位置代码,附加地理信息
+                if location_code and location_code in self.LOCATION_DATABASE:
+                    geo_data = self.LOCATION_DATABASE[location_code]
+                    endpoint = ServerEndpoint(
+                        ip=ip_address,
+                        port=port,
+                        tls=requires_tls,
+                        datacenter=location_code,
+                        region=geo_data["region"],
+                        country=geo_data["country"],
+                        city=geo_data["city"],
+                        iata=location_code,
+                        asn=13335
+                    )
+                else:
+                    # 使用默认全球配置
+                    endpoint = ServerEndpoint(
+                        ip=ip_address,
+                        port=port,
+                        tls=requires_tls,
+                        datacenter="Cloudflare",
+                        region="Global Anycast",
+                        country="US",
+                        city="",
+                        iata="",
+                        asn=13335
+                    )
+
+                endpoints.append(endpoint)
+
+            logger.info(f"创建了 {len(endpoints)} 个CDN端点 (port={port}, tls={requires_tls})")
+            return endpoints
 
 
 # 创建全局CDN提供器实例
